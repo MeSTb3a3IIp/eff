@@ -1,0 +1,1677 @@
+package service
+
+type Container struct {
+    ContainerName string
+
+    CPUUsage    []float64 // временной ряд CPU usage (милликоры)
+    MemoryUsage []float64 // временной ряд RAM usage (MiB)
+    Throttling  []float64 // %
+    OOMKills    []float64 // счётчик/инкременты
+
+    CPULimit      float64 // milliCPU
+    MemoryLimit   float64 // MiB
+    CPURequest    float64 // milliCPU
+    MemoryRequest float64 // MiB
+
+    Timestamps []int64 // unix timestamps
+}
+package service
+
+import (
+    "context"
+    "eff/internal/app/projects/service"
+)
+
+type Service interface {
+    Run(ctx context.Context, p service.Project) (string, error)
+}
+package service
+
+import (
+    "context"
+    "errors"
+    "fmt"
+    "net/http"
+    "time"
+
+    pservice "eff/project/pservice" // замените на реальный импорт
+)
+
+// -----------------------------
+// service.go
+//
+// В этом файле — только минимальное определение ServiceImpl и метод Run.
+// Run объединяет уже реализованные вспомогательные функции:
+//   - normalize(ctx, p) ([]Container, error)         // собирает и нормализует метрики контейнеров
+//   - Seasonality(ctx, p) (SeasonalData, error)     // вычисляет сезонность приложения
+//   - AnalyzeStability(containers, seasonal, name)  // генерирует текстовый отчёт
+//
+// Контракт:
+//   func (s *ServiceImpl) Run(ctx context.Context, p pservice.Project) (string, error)
+// Возвращает готовый текстовый отчёт (human-readable) и ошибку.
+//
+// Примечание:
+// - В этом файле НЕ реализованы normalize/Seasonality/AnalyzeStability — они должны быть
+//   реализованы в других файлах пакета (как у тебя уже есть).
+// - ServiceImpl содержит минимальные зависимости; при необходимости расширяй поля.
+// -----------------------------
+
+// ServiceImpl — минимальная реализация сервиса для анализа.
+// Поля можно расширять: логгер, DB, кастомный HTTP клиент, кэш и т.д.
+type ServiceImpl struct {
+    // HTTPClient используется для вызовов внешних сервисов (Prometheus, Python seasonality service и т.д.).
+    // Если nil — внутри Run/вспомогательных функций должен использоваться http.DefaultClient или создаётся новый.
+    HTTPClient *http.Client
+
+    // Дополнительные зависимости (логгер, репозитории и т.д.) можно добавить здесь.
+    // Logger LoggerInterface
+    // DB     *sql.DB
+}
+
+// NewServiceImpl создаёт ServiceImpl с разумными дефолтами.
+func NewServiceImpl() *ServiceImpl {
+    return &ServiceImpl{
+        HTTPClient: &http.Client{Timeout: 30 * time.Second},
+    }
+}
+
+// Run — главная функция анализа: собирает метрики, вычисляет сезонность и генерирует отчёт.
+// Порядок:
+//  1) Проверка входного проекта и подстановка дефолтного интервала анализа (если нужно).
+//  2) Вызов normalize для получения []Container.
+//  3) Вызов Seasonality для получения SeasonalData.
+//  4) Вызов AnalyzeStability для генерации текстового отчёта.
+//  5) Возврат reportText и error.
+//
+// Важно:
+//  - normalize и Seasonality должны быть реализованы в пакете (как у тебя).
+//  - AnalyzeStability должен принимать контейнеры и seasonal и возвращать string (report).
+func (s *ServiceImpl) Run(ctx context.Context, p pservice.Project) (string, error) {
+    // Валидация входных данных
+    if p.Kubeconfig == "" {
+        return errors.New("project is not configured: kubeconfig is missing")
+    }
+    if p.PrometheusURL == "" {
+        return errors.New("project is not configured: prometheus_url is missing")
+    }
+
+
+    // Если в проекте не задан интервал для сезонного анализа, подставляем последние 7 дней.
+    // Seasonality ожидает AnalysisStart/AnalysisEnd в pservice.Project.
+    if p.AnalysisStart.IsZero() || p.AnalysisEnd.IsZero() || !p.AnalysisEnd.After(p.AnalysisStart) {
+        now := time.Now().UTC()
+        p.AnalysisEnd = now
+        p.AnalysisStart = now.Add(-7 * 24 * time.Hour)
+    }
+
+    // 1) Собираем и нормализуем контейнерные метрики.
+    containers, err := s.normalize(ctx, p)
+    if err != nil {
+        return "", fmt.Errorf("normalize failed: %w", err)
+    }
+    if len(containers) == 0 {
+        return "", errors.New("no containers found or no metrics available for project")
+    }
+
+    // 2) Вычисляем сезонность приложения (агрегированная hourly RPS + внешняя модель).
+    seasonal, err := s.Seasonality(ctx, p)
+    if err != nil {
+        // Вариант поведения: можно продолжить с conservative defaults, но здесь возвращаем ошибку,
+        // чтобы вызывающий код мог принять решение. При желании можно заменить на:
+        // seasonal = SeasonalData{IsSeasonal:false, Slots168: make([]bool,168), TrendFactor:1.0, GlobalConf:0.0}
+        return "", fmt.Errorf("seasonality analysis failed: %w", err)
+    }
+
+    // 3) Генерируем текстовый отчёт с рекомендациями.
+    reportText, err := AnalyzeStability(containers, seasonal, p.Name)
+    if err != nil {
+        return "", fmt.Errorf("stability analysis failed: %w", err)
+    }
+
+    // 4) Возвращаем готовый текст отчёта.
+    return reportText, nil
+}
+package service
+
+import (
+    "context"
+    "encoding/json"
+    "errors"
+    "fmt"
+    "io"
+    "net/http"
+    "net/url"
+    "path"
+    "strings"
+    "time"
+
+    pservice "eff/internal/app/projects/service"
+
+    corev1 "k8s.io/api/core/v1"
+    metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+    "k8s.io/client-go/kubernetes"
+    "k8s.io/client-go/rest"
+    "k8s.io/client-go/tools/clientcmd"
+)
+
+//
+// ============================================================
+// =============== 1. ПОДКЛЮЧЕНИЕ К KUBERNETES =================
+// ============================================================
+//
+
+func buildKubeConfig(kubeconfig string) (*rest.Config, error) {
+    return clientcmd.RESTConfigFromKubeConfig([]byte(kubeconfig))
+}
+
+//
+// ============================================================
+// =============== 2. СБОР ВСЕХ КОНТЕЙНЕРОВ ====================
+// ============================================================
+//
+
+type containerSource struct {
+    Namespace     string
+    PodName       string
+    ContainerName string
+}
+
+func listAllContainers(ctx context.Context, client *kubernetes.Clientset) ([]containerSource, error) {
+    pods, err := client.CoreV1().Pods("").List(ctx, metav1.ListOptions{})
+    if err != nil {
+        return nil, err
+    }
+
+    var out []containerSource
+    for _, pod := range pods.Items {
+        for _, c := range pod.Spec.Containers {
+            out = append(out, containerSource{
+                Namespace:     pod.Namespace,
+                PodName:       pod.Name,
+                ContainerName: c.Name,
+            })
+        }
+    }
+    return out, nil
+}
+
+//
+// ============================================================
+// =============== 3. СБОР LIMITS + REQUESTS ===================
+// ============================================================
+//
+
+func getContainerResources(
+    ctx context.Context,
+    client *kubernetes.Clientset,
+    src containerSource,
+) (cpuReq, memReq, cpuLim, memLim float64, err error) {
+
+    pod, err := client.CoreV1().Pods(src.Namespace).Get(ctx, src.PodName, metav1.GetOptions{})
+    if err != nil {
+        return 0, 0, 0, 0, err
+    }
+
+    for _, c := range pod.Spec.Containers {
+        if c.Name != src.ContainerName {
+            continue
+        }
+
+        if q, ok := c.Resources.Requests[corev1.ResourceCPU]; ok {
+            cpuReq = float64(q.MilliValue())
+        }
+        if q, ok := c.Resources.Requests[corev1.ResourceMemory]; ok {
+            memReq = float64(q.Value()) / (1024 * 1024)
+        }
+
+        if q, ok := c.Resources.Limits[corev1.ResourceCPU]; ok {
+            cpuLim = float64(q.MilliValue())
+        }
+        if q, ok := c.Resources.Limits[corev1.ResourceMemory]; ok {
+            memLim = float64(q.Value()) / (1024 * 1024)
+        }
+
+        break
+    }
+
+    return cpuReq, memReq, cpuLim, memLim, nil
+}
+
+//
+// ============================================================
+// =============== 4. СБОР МЕТРИК ИЗ PROMETHEUS ===============
+// ============================================================
+//
+
+type promRangeResponse struct {
+    Status string `json:"status"`
+    Data   struct {
+        ResultType string           `json:"resultType"`
+        Result     []promTimeSeries `json:"result"`
+    } `json:"data"`
+}
+
+type promTimeSeries struct {
+    Metric map[string]string `json:"metric"`
+    Values [][]interface{}   `json:"values"`
+}
+
+func promQueryRange(
+    client *http.Client,
+    baseURL string,
+    query string,
+    start, end time.Time,
+    step time.Duration,
+) ([]float64, []int64, error) {
+
+    u, err := url.Parse(baseURL)
+    if err != nil {
+        return nil, nil, err
+    }
+    u.Path = path.Join(u.Path, "/api/v1/query_range")
+
+    q := u.Query()
+    q.Set("query", query)
+    q.Set("start", fmt.Sprintf("%d", start.Unix()))
+    q.Set("end", fmt.Sprintf("%d", end.Unix()))
+    q.Set("step", fmt.Sprintf("%.0f", step.Seconds()))
+    u.RawQuery = q.Encode()
+
+    req, _ := http.NewRequest(http.MethodGet, u.String(), nil)
+    resp, err := client.Do(req)
+    if err != nil {
+        return nil, nil, err
+    }
+    defer resp.Body.Close()
+
+    if resp.StatusCode != 200 {
+        body, _ := io.ReadAll(resp.Body)
+        return nil, nil, fmt.Errorf("prometheus error: %s", strings.TrimSpace(string(body)))
+    }
+
+    var pr promRangeResponse
+    if err := json.NewDecoder(resp.Body).Decode(&pr); err != nil {
+        return nil, nil, err
+    }
+
+    if pr.Status != "success" || len(pr.Data.Result) == 0 {
+        return nil, nil, nil
+    }
+
+    series := pr.Data.Result[0]
+
+    var values []float64
+    var timestamps []int64
+
+    for _, v := range series.Values {
+        if len(v) != 2 {
+            continue
+        }
+
+        tsFloat, ok := v[0].(float64)
+        if !ok {
+            continue
+        }
+        ts := int64(tsFloat)
+
+        valStr, ok := v[1].(string)
+        if !ok {
+            continue
+        }
+
+        var val float64
+        fmt.Sscanf(valStr, "%f", &val)
+
+        timestamps = append(timestamps, ts)
+        values = append(values, val)
+    }
+
+    return values, timestamps, nil
+}
+
+func qCPU(c containerSource) string {
+    return fmt.Sprintf(
+        `rate(container_cpu_usage_seconds_total{namespace="%s",pod="%s",container="%s"}[5m]) * 1000`,
+        c.Namespace, c.PodName, c.ContainerName,
+    )
+}
+
+func qMem(c containerSource) string {
+    return fmt.Sprintf(
+        `container_memory_working_set_bytes{namespace="%s",pod="%s",container="%s"} / 1024 / 1024`,
+        c.Namespace, c.PodName, c.ContainerName,
+    )
+}
+
+func qTh(c containerSource) string {
+    return fmt.Sprintf(
+        `rate(container_cpu_cfs_throttled_seconds_total{namespace="%s",pod="%s",container="%s"}[5m]) * 100`,
+        c.Namespace, c.PodName, c.ContainerName,
+    )
+}
+
+func qOOM(c containerSource) string {
+    return fmt.Sprintf(
+        `increase(container_oom_events_total{namespace="%s",pod="%s",container="%s"}[1h])`,
+        c.Namespace, c.PodName, c.ContainerName,
+    )
+}
+
+//
+// ============================================================
+// =============== 5. АГРЕГАЦИЯ РЕПЛИК КОНТЕЙНЕРА =============
+// ============================================================
+//
+
+func mergeSeries(base []float64, add []float64) []float64 {
+    if len(base) == 0 {
+        return add
+    }
+    if len(add) == 0 {
+        return base
+    }
+
+    out := make([]float64, len(base))
+    for i := range base {
+        out[i] = base[i] + add[i]
+    }
+    return out
+}
+
+func mergeTimestamps(base, add []int64) []int64 {
+    if len(base) == 0 {
+        return add
+    }
+    return base // timestamps одинаковые, берём первые
+}
+
+//
+// ============================================================
+// =============== 6. ГЛАВНАЯ ФУНКЦИЯ НОРМАЛИЗАЦИИ =============
+// ============================================================
+//
+
+func (s *ServiceImpl) normalize(ctx context.Context, p pservice.Project) ([]Container, error) {
+    if p.Kubeconfig == "" || p.PrometheusURL == "" {
+        return nil, errors.New("project is not configured")
+    }
+
+    // --- подключение к Kubernetes ---
+    cfg, err := buildKubeConfig(p.Kubeconfig)
+    if err != nil {
+        return nil, err
+    }
+    k8s, err := kubernetes.NewForConfig(cfg)
+    if err != nil {
+        return nil, err
+    }
+
+    // --- собираем все контейнеры ---
+    sources, err := listAllContainers(ctx, k8s)
+    if err != nil {
+        return nil, err
+    }
+
+    // --- HTTP клиент для Prometheus ---
+    prom := &http.Client{Timeout: 30 * time.Second}
+
+    start := time.Now().Add(-7 * 24 * time.Hour)
+    end := time.Now()
+    step := 5 * time.Minute
+
+    // агрегатор по имени контейнера
+    containers := map[string]*Container{}
+
+    for _, src := range sources {
+
+        // --- лимиты + запросы ---
+        cpuReq, memReq, cpuLim, memLim, err := getContainerResources(ctx, k8s, src)
+        if err != nil {
+            continue
+        }
+
+        // --- метрики ---
+        cpu, ts, _ := promQueryRange(prom, p.PrometheusURL, qCPU(src), start, end, step)
+        mem, _, _ := promQueryRange(prom, p.PrometheusURL, qMem(src), start, end, step)
+        th, _, _ := promQueryRange(prom, p.PrometheusURL, qTh(src), start, end, step)
+        oom, _, _ := promQueryRange(prom, p.PrometheusURL, qOOM(src), start, end, step)
+
+        // --- агрегируем по имени контейнера ---
+        c, ok := containers[src.ContainerName]
+        if !ok {
+            c = &Container{Name: src.ContainerName}
+            containers[src.ContainerName] = c
+        }
+
+        c.CPULimit += cpuLim
+        c.MemoryLimit += memLim
+        c.CPURequest += cpuReq
+        c.MemoryRequest += memReq
+
+        c.CPUUsage = mergeSeries(c.CPUUsage, cpu)
+        c.MemoryUsage = mergeSeries(c.MemoryUsage, mem)
+        c.Throttling = mergeSeries(c.Throttling, th)
+        c.OOMKills = mergeSeries(c.OOMKills, oom)
+
+        c.Timestamps = mergeTimestamps(c.Timestamps, ts)
+    }
+
+    // --- конвертируем map → slice ---
+    var out []Container
+    for _, c := range containers {
+        out = append(out, *c)
+    }
+
+    return out, nil
+}
+package service
+
+import (
+    "bytes"
+    "context"
+    "encoding/json"
+    "errors"
+    "fmt"
+    "net/http"
+    "os"
+    "time"
+)
+
+//
+// seasonal.go
+//
+// Этот файл:
+//  - формирует PromQL для агрегированного hourly RPS по приложению,
+//  - вызывает promQueryRange (реализован в normalize.go) с step=1h,
+//  - отправляет полученный ряд в Python /analyze,
+//  - возвращает минимальную структуру SeasonalData.
+//
+// В этом файле НЕ дублируются структуры контейнера/normalized data из домена.
+// Создаём только структуры, относящиеся к сезонности.
+//
+
+// SeasonalData — минимальный результат анализа сезонности, возвращаемый в Go.
+type SeasonalData struct {
+    IsSeasonal  bool    `json:"is_seasonal"`
+    Slots168    []bool  `json:"slots_168"`
+    TrendFactor float64 `json:"trend_factor"`
+    GlobalConf  float64 `json:"global_confidence"`
+    Notes       string  `json:"notes"`
+}
+
+// Константы
+const (
+    DefaultSeasonalPeriod = 168
+    DefaultMinWeeks       = 6
+    DefaultPythonURLEnv   = "SEASONALITY_PYTHON_URL"
+)
+
+// promQueryRangeSeasonal — улучшенная версия для сезонности.
+// Она агрегирует ВСЕ ряды, которые вернул Prometheus, в один итоговый ряд.
+func promQueryRangeSeasonal(
+    client *http.Client,
+    baseURL string,
+    query string,
+    start, end time.Time,
+    step time.Duration,
+) ([]float64, []int64, error) {
+
+    // --- Формируем URL ---
+    u, err := url.Parse(baseURL)
+    if err != nil {
+        return nil, nil, err
+    }
+    u.Path = path.Join(u.Path, "/api/v1/query_range")
+
+    q := u.Query()
+    q.Set("query", query)
+    q.Set("start", fmt.Sprintf("%d", start.Unix()))
+    q.Set("end", fmt.Sprintf("%d", end.Unix()))
+    q.Set("step", fmt.Sprintf("%.0f", step.Seconds()))
+    u.RawQuery = q.Encode()
+
+    req, _ := http.NewRequest(http.MethodGet, u.String(), nil)
+    resp, err := client.Do(req)
+    if err != nil {
+        return nil, nil, err
+    }
+    defer resp.Body.Close()
+
+    if resp.StatusCode != 200 {
+        body, _ := io.ReadAll(resp.Body)
+        return nil, nil, fmt.Errorf("prometheus error: %s", strings.TrimSpace(string(body)))
+    }
+
+    var pr promRangeResponse
+    if err := json.NewDecoder(resp.Body).Decode(&pr); err != nil {
+        return nil, nil, err
+    }
+
+    if pr.Status != "success" || len(pr.Data.Result) == 0 {
+        return nil, nil, nil
+    }
+
+    // --- Собираем timestamps из первой серии (они одинаковые у всех) ---
+    first := pr.Data.Result[0]
+    var timestamps []int64
+    for _, v := range first.Values {
+        tsFloat, ok := v[0].(float64)
+        if !ok {
+            continue
+        }
+        timestamps = append(timestamps, int64(tsFloat))
+    }
+
+    // --- Инициализируем итоговый массив нулями ---
+    values := make([]float64, len(timestamps))
+
+    // --- Суммируем ВСЕ series ---
+    for _, series := range pr.Data.Result {
+        for i, v := range series.Values {
+            if len(v) != 2 {
+                continue
+            }
+
+            valStr, ok := v[1].(string)
+            if !ok {
+                continue
+            }
+
+            var val float64
+            fmt.Sscanf(valStr, "%f", &val)
+
+            values[i] += val
+        }
+    }
+
+    return values, timestamps, nil
+}
+
+
+// buildPayloadForPython формирует JSON payload для Python сервиса.
+// timestamps — unix seconds (UTC), values — соответствующие hourly RPS.
+func buildPayloadForPython(timestamps []int64, values []float64) (map[string]interface{}, error) {
+    if len(timestamps) != len(values) {
+        return nil, errors.New("timestamps and values length mismatch")
+    }
+    if len(timestamps) == 0 {
+        return nil, errors.New("empty series")
+    }
+    tsStrings := make([]string, 0, len(timestamps))
+    for _, t := range timestamps {
+        tsStrings = append(tsStrings, time.Unix(t, 0).UTC().Format(time.RFC3339))
+    }
+    payload := map[string]interface{}{
+        "timestamps": tsStrings,
+        "values":     values,
+    }
+    return payload, nil
+}
+
+// CallSeasonalityService отправляет hourly ряд в Python endpoint /analyze и парсит ответ.
+// Возвращает SeasonalData или ошибку.
+func (s *ServiceImpl) CallSeasonalityService(ctx context.Context, timestamps []int64, values []float64) (SeasonalData, error) {
+    var empty SeasonalData
+
+    if len(timestamps) != len(values) {
+        return empty, errors.New("timestamps and values length mismatch")
+    }
+    if len(timestamps) == 0 {
+        return empty, errors.New("empty series")
+    }
+
+    // Минимальная история
+    required := DefaultSeasonalPeriod * DefaultMinWeeks
+    if len(timestamps) < required {
+        return SeasonalData{
+            IsSeasonal:  false,
+            Slots168:    make([]bool, DefaultSeasonalPeriod),
+            TrendFactor: 1.0,
+            GlobalConf:  0.0,
+            Notes:       fmt.Sprintf("insufficient data: need >= %d hourly points, got %d", required, len(timestamps)),
+        }, nil
+    }
+
+    payload, err := buildPayloadForPython(timestamps, values)
+    if err != nil {
+        return empty, fmt.Errorf("build payload failed: %w", err)
+    }
+
+    bodyBytes, err := json.Marshal(payload)
+    if err != nil {
+        return empty, fmt.Errorf("json marshal failed: %w", err)
+    }
+
+    pythonURL := os.Getenv(DefaultPythonURLEnv)
+    if pythonURL == "" {
+        pythonURL = "http://python-service:5000/analyze"
+    }
+
+    req, err := http.NewRequestWithContext(ctx, http.MethodPost, pythonURL, bytes.NewReader(bodyBytes))
+    if err != nil {
+        return empty, fmt.Errorf("create request failed: %w", err)
+    }
+    req.Header.Set("Content-Type", "application/json")
+
+    client := &http.Client{Timeout: 30 * time.Second}
+    resp, err := client.Do(req)
+    if err != nil {
+        return empty, fmt.Errorf("http request failed: %w", err)
+    }
+    defer resp.Body.Close()
+
+    if resp.StatusCode != http.StatusOK {
+        var buf bytes.Buffer
+        _, _ = buf.ReadFrom(resp.Body)
+        return empty, fmt.Errorf("python service returned status %d: %s", resp.StatusCode, buf.String())
+    }
+
+    dec := json.NewDecoder(resp.Body)
+    var respObj SeasonalData
+    if err := dec.Decode(&respObj); err != nil {
+        return empty, fmt.Errorf("decode response failed: %w", err)
+    }
+
+    // Нормализация полей ответа
+    if respObj.Slots168 == nil || len(respObj.Slots168) != DefaultSeasonalPeriod {
+        respObj.Slots168 = make([]bool, DefaultSeasonalPeriod)
+    }
+    if respObj.TrendFactor == 0 || respObj.TrendFactor != respObj.TrendFactor { // NaN check
+        respObj.TrendFactor = 1.0
+    }
+
+    return respObj, nil
+}
+
+// Seasonality — основной метод: сам запрашивает агрегированный hourly ряд из Prometheus и вызывает Python.
+// Вход:
+//  - ctx
+//  - p: проект (используем p.PrometheusURL и p.Name; также ожидаем, что в p добавлены AnalysisStart и AnalysisEnd типа time.Time)
+// Возврат: SeasonalData
+func (s *ServiceImpl) Seasonality(ctx context.Context, p pservice.Project) (SeasonalData, error) {
+    // Проверки проекта
+    if p.PrometheusURL == "" {
+        return SeasonalData{}, errors.New("project PrometheusURL is empty")
+    }
+    // Ожидаем, что проект содержит AnalysisStart и AnalysisEnd (time.Time).
+    // Пожалуйста, добавьте эти поля в pservice.Project:
+    //   AnalysisStart time.Time
+    //   AnalysisEnd   time.Time
+    // Если их нет — вызывающий код должен передавать нужный интервал другим способом.
+    start := p.AnalysisStart
+    end := p.AnalysisEnd
+    if start.IsZero() || end.IsZero() || !end.After(start) {
+        return SeasonalData{}, errors.New("invalid analysis interval in project (AnalysisStart/AnalysisEnd)")
+    }
+
+    // Формируем PromQL: агрегируем по приложению (sum) и считаем hourly RPS.
+    // Важно: у приложения должна быть метрика http_requests_total или аналогичная.
+    // Здесь используем label job="<project.Name>" — при необходимости адаптируйте.
+    promql := fmt.Sprintf(`sum(increase(http_requests_total{job="%s"}[1h])) / 3600`, p.Name)
+
+    // Используем promQueryRange (реализован в normalize.go) с step=1h.
+    promClient := &http.Client{Timeout: 30 * time.Second}
+    values, timestamps, err := promQueryRangeSeasonal(promClient, p.PrometheusURL, promql, start, end, time.Hour)
+
+	if err != nil {
+        return SeasonalData{}, fmt.Errorf("prometheus query failed: %w", err)
+    }
+    if len(values) == 0 || len(timestamps) == 0 {
+        return SeasonalData{
+            IsSeasonal:  false,
+            Slots168:    make([]bool, DefaultSeasonalPeriod),
+            TrendFactor: 1.0,
+            GlobalConf:  0.0,
+            Notes:       "prometheus returned empty series for aggregated RPS",
+        }, nil
+    }
+
+    // Вызов Python сервиса
+    result, err := s.CallSeasonalityService(ctx, timestamps, values)
+    if err != nil {
+        return SeasonalData{}, fmt.Errorf("seasonality service call failed: %w", err)
+    }
+
+    // Можно здесь логировать result или сохранять в БД
+    return result, nil
+}
+# Зависимости:
+# pip install pandas numpy statsmodels flask
+
+import numpy as np
+import pandas as pd
+from statsmodels.tsa.seasonal import STL
+from flask import Flask, request, jsonify
+from typing import Dict, Any
+
+app = Flask(__name__)
+
+def _mad(x: np.ndarray) -> float:
+    x = np.asarray(x)
+    med = np.nanmedian(x)
+    return float(np.nanmedian(np.abs(x - med)))
+
+def detect_seasonality_from_json(payload: Dict[str, Any],
+                                 step: str = '1H',
+                                 seasonal_period: int = 168,
+                                 min_weeks: int = 6,
+                                 slot_threshold: float = 0.5,
+                                 robust: bool = True,
+                                 trend_mode: str = 'ratio') -> Dict[str, Any]:
+    """
+    Вход: payload (dict) с ключами:
+      - "timestamps": list of ISO8601 strings (UTC recommended)
+      - "values": list of numeric values (hourly RPS from Go)
+    Возврат: dict с полями:
+      - is_seasonal: bool
+      - slots_168: list[bool] длины 168
+      - trend_factor: float
+      - slot_confidence: list[float]
+      - global_confidence: float
+      - notes: str
+    """
+    # --- Валидация входа
+    if not isinstance(payload, dict):
+        return {"is_seasonal": False, "slots_168": [False]*seasonal_period,
+                "trend_factor": 1.0, "slot_confidence": [0.0]*seasonal_period,
+                "global_confidence": 0.0, "notes": "payload must be a dict"}
+
+    ts = payload.get("timestamps")
+    vals = payload.get("values")
+    if ts is None or vals is None:
+        return {"is_seasonal": False, "slots_168": [False]*seasonal_period,
+                "trend_factor": 1.0, "slot_confidence": [0.0]*seasonal_period,
+                "global_confidence": 0.0, "notes": "payload must contain 'timestamps' and 'values'"}
+    if len(ts) != len(vals):
+        return {"is_seasonal": False, "slots_168": [False]*seasonal_period,
+                "trend_factor": 1.0, "slot_confidence": [0.0]*seasonal_period,
+                "global_confidence": 0.0, "notes": "timestamps and values length mismatch"}
+
+    # --- Построение pandas.Series (ожидаем, что Go уже прислал hourly точки)
+    try:
+        index = pd.to_datetime(ts, utc=True)
+        series = pd.Series(data=vals, index=index).sort_index()
+    except Exception as e:
+        return {"is_seasonal": False, "slots_168": [False]*seasonal_period,
+                "trend_factor": 1.0, "slot_confidence": [0.0]*seasonal_period,
+                "global_confidence": 0.0, "notes": f"datetime parse error: {e}"}
+
+    # --- Ресемплинг на случай, если Go прислал нерегулярно (безопасность)
+    try:
+        series_hourly = series.resample(step).mean()
+    except Exception as e:
+        return {"is_seasonal": False, "slots_168": [False]*seasonal_period,
+                "trend_factor": 1.0, "slot_confidence": [0.0]*seasonal_period,
+                "global_confidence": 0.0, "notes": f"resample failed: {e}"}
+
+    series_hourly = series_hourly.dropna()
+    required_points = seasonal_period * min_weeks
+    if len(series_hourly) < required_points:
+        return {"is_seasonal": False, "slots_168": [False]*seasonal_period,
+                "trend_factor": 1.0, "slot_confidence": [0.0]*seasonal_period,
+                "global_confidence": 0.0,
+                "notes": f"insufficient data: need >= {required_points} hourly points, got {len(series_hourly)}"}
+
+    # --- STL
+    try:
+        stl = STL(series_hourly, period=seasonal_period, robust=robust)
+        res = stl.fit()
+    except Exception as e:
+        return {"is_seasonal": False, "slots_168": [False]*seasonal_period,
+                "trend_factor": 1.0, "slot_confidence": [0.0]*seasonal_period,
+                "global_confidence": 0.0, "notes": f"STL failed: {e}"}
+
+    seasonal = pd.Series(res.seasonal, index=series_hourly.index)
+    trend = pd.Series(res.trend, index=series_hourly.index)
+    resid = pd.Series(res.resid, index=series_hourly.index)
+
+    # --- Группировка seasonal по 168 слотам (Mon00..Sun23)
+    slot_vals = {i: [] for i in range(seasonal_period)}
+    t0 = seasonal.index[0].floor('D')
+    weeks_per_slot = {i: set() for i in range(seasonal_period)}
+    for ts_idx, val in seasonal.items():
+        slot = ts_idx.weekday() * 24 + ts_idx.hour
+        slot_vals[slot].append(float(val))
+        week_idx = int((ts_idx.floor('D') - t0).days // 7)
+        weeks_per_slot[slot].add(week_idx)
+
+    history_weeks = max(1, int((seasonal.index[-1].floor('D') - t0).days // 7) + 1)
+
+    # --- Оценка шума и метрик слотов
+    noise_level = _mad(resid.values)
+    eps = 1e-9
+    if noise_level < eps:
+        noise_level = eps
+
+    medians = np.zeros(seasonal_period)
+    strengths = np.zeros(seasonal_period)
+    repeatabilities = np.zeros(seasonal_period)
+    for i in range(seasonal_period):
+        vals_i = np.asarray(slot_vals[i]) if slot_vals[i] else np.array([])
+        med = float(np.nanmedian(vals_i)) if vals_i.size > 0 else 0.0
+        medians[i] = med
+        strengths[i] = np.abs(med) / noise_level
+        weeks_present = len(weeks_per_slot[i])
+        repeatabilities[i] = weeks_present / float(history_weeks) if history_weeks > 0 else 0.0
+
+    # --- Нормализация и confidence
+    s_min, s_max = strengths.min(), strengths.max()
+    if s_max - s_min < 1e-12:
+        norm_strength = np.zeros_like(strengths)
+    else:
+        norm_strength = (strengths - s_min) / (s_max - s_min)
+
+    w_strength = 0.7
+    w_repeat = 0.3
+    slot_confidence = w_strength * norm_strength + w_repeat * repeatabilities
+
+    slots_168_bool = (slot_confidence >= slot_threshold).tolist()
+    selected = np.array(slots_168_bool, dtype=bool)
+    global_confidence = float(slot_confidence[selected].mean()) if selected.any() else 0.0
+    is_seasonal = bool(selected.any())
+
+    # --- trend_factor (ratio или slope)
+    trend_factor = 1.0
+    try:
+        if trend_mode == 'ratio':
+            t0_val = float(trend.iloc[0])
+            tlast_val = float(trend.iloc[-1])
+            if np.isfinite(t0_val) and t0_val != 0:
+                trend_factor = float(tlast_val / t0_val)
+            else:
+                x = np.arange(len(trend))
+                coef = np.polyfit(x, trend.values, 1)
+                slope = coef[0]
+                mean_tr = float(np.nanmean(trend.values)) if np.nanmean(trend.values) != 0 else 1.0
+                trend_factor = 1.0 + float(slope / mean_tr)
+        else:
+            x = np.arange(len(trend))
+            coef = np.polyfit(x, trend.values, 1)
+            slope = coef[0]
+            mean_tr = float(np.nanmean(trend.values)) if np.nanmean(trend.values) != 0 else 1.0
+            trend_factor = 1.0 + float(slope / mean_tr)
+    except Exception:
+        trend_factor = 1.0
+
+    trend_factor = float(np.clip(trend_factor, 0.1, 10.0))
+
+    return {
+        "is_seasonal": bool(is_seasonal),
+        "slots_168": [bool(x) for x in slots_168_bool],
+        "trend_factor": trend_factor,
+        "slot_confidence": slot_confidence.tolist(),
+        "global_confidence": global_confidence,
+        "notes": "ok"
+    }
+
+# --- Flask endpoint (приём JSON от Go)
+@app.route("/analyze", methods=["POST"])
+def analyze():
+    """
+    Ожидает JSON:
+    {
+      "timestamps": ["2026-04-01T00:00:00Z", ...],
+      "values": [12.3, 11.8, ...]
+    }
+    """
+    payload = request.get_json(force=True)
+    result = detect_seasonality_from_json(payload)
+    return jsonify(result), 200
+
+# Для локального теста:
+# if __name__ == "__main__":
+#     app.run(host="0.0.0.0", port=5000)
+package service
+
+import (
+    "fmt"
+    "math"
+    "sort"
+    "strings"
+    "time"
+)
+
+//
+// stability_report.go
+//
+// Полный самодостаточный файл для анализа контейнеров и генерации текстового отчёта.
+// - Использует входные структуры Container и SeasonalData (определены ниже).
+// - Анализ выполняется по исходным точкам (scrape interval может быть любым).
+// - Основной экспортируемый метод: AnalyzeStability(containers, seasonal, projectName) (string, error)
+//   возвращает готовый текстовый отчёт (reportText) и ошибку.
+// - В коде подробно прокомментированы этапы анализа и обоснования формул.
+//
+// Примечание: при интеграции в проект можно вынести константы в конфиг и добавить логирование/параллелизацию.
+//
+
+// -----------------------------
+// Входные структуры (как ты дал их ранее)
+// -----------------------------
+type SeasonalData struct {
+    IsSeasonal  bool    `json:"is_seasonal"`
+    Slots168    []bool  `json:"slots_168"`
+    TrendFactor float64 `json:"trend_factor"`
+    GlobalConf  float64 `json:"global_confidence"`
+    Notes       string  `json:"notes"`
+}
+
+type Container struct {
+    ContainerName string
+
+    CPUUsage    []float64 // временной ряд CPU usage (милликоры)
+    MemoryUsage []float64 // временной ряд RAM usage (MiB)
+    Throttling  []float64 // %
+    OOMKills    []float64 // счётчик/инкременты
+
+    CPULimit      float64 // milliCPU
+    MemoryLimit   float64 // MiB
+    CPURequest    float64 // milliCPU
+    MemoryRequest float64 // MiB
+
+    Timestamps []int64 // unix timestamps
+}
+
+// -----------------------------
+// Конфигурационные константы и пояснения
+// -----------------------------
+//
+// Все константы вынесены сюда и подробно прокомментированы.
+// Их можно вынести в конфиг/ENV при необходимости.
+// -----------------------------
+
+const (
+    // Минимальное число seasonal точек для использования seasonal‑базы (по умолчанию 2 недели при hourly).
+    // Важно: мы не агрегируем точки в часы; это порог по числу точек внутри seasonal слотов.
+    minPointsForSeasonal = 24 * 7 * 2 // 336
+
+    // Веса для StabilityScore (сумма = 1)
+    weightCV    = 0.45
+    weightBurst = 0.35
+    weightRep   = 0.20
+
+    // Нормировочные константы для сглаживания экстремумов
+    cCV = 0.5
+    cB  = 1.0
+
+    // Параметры сигмоиды для нормализации в [0,1]
+    sigmoidK  = 5.0
+    sigmoidX0 = 0.5
+
+    // Верхние границы запасов
+    sMax = 0.6 // максимум дополнительного запаса для request (до +60%)
+    lMax = 1.0 // максимум дополнительного запаса для limit (до +100%)
+
+    // Усиление при уверенной сезонности и при растущем тренде
+    betaG  = 0.2
+    gammaG = 0.2
+    betaT  = 0.5
+    gammaT = 0.8
+
+    // Минимальный множитель между request и limit
+    minLimitMultiplier = 1.3
+
+    // Throttling thresholds (в процентах)
+    throttlingWarningPct  = 5.0
+    throttlingCriticalPct = 15.0
+
+    // MAD threshold для детекции выбросов
+    madK = 6.0
+
+    // Частота аномалий для override
+    anomalyFrequencyThreshold = 0.01
+
+    // Override factor при серьёзных аномалиях (увеличение limit)
+    anomalyOverrideFactor = 1.2
+)
+
+// -----------------------------
+// Результирующие структуры
+// -----------------------------
+type ContainerStability struct {
+    Name string
+
+    // CPU stats (milliCPU)
+    CPU_P50  float64
+    CPU_P90  float64
+    CPU_P95  float64
+    CPU_P99  float64
+    CPU_Med  float64
+    CPU_Mean float64
+    CPU_Std  float64
+    CPU_CV   float64
+    CPU_Burstiness     float64
+    CPU_ThrottlingMean float64
+    CPU_GlobalP99      float64
+    CPU_GlobalMedian   float64
+
+    // Memory stats (MiB)
+    Mem_P50  float64
+    Mem_P90  float64
+    Mem_P95  float64
+    Mem_P99  float64
+    Mem_Med  float64
+    Mem_Mean float64
+    Mem_Std  float64
+    Mem_CV   float64
+    OOMKills int
+    Mem_GlobalP99 float64
+    Mem_GlobalMed float64
+
+    // Stability and factors
+    StabilityScore float64
+    SF             float64
+    LF             float64
+
+    // Current and proposed resources
+    CurrentCPURequest    float64
+    CurrentCPULimit      float64
+    CurrentMemoryRequest float64
+    CurrentMemoryLimit   float64
+
+    ProposedCPURequest    float64
+    ProposedCPULimit      float64
+    ProposedMemoryRequest float64
+    ProposedMemoryLimit   float64
+
+    // Residual/anomaly info
+    ResidualAnomalyFreq   float64
+    ResidualAnomalyMaxAmp float64
+    ResidualAnomalyCount  int
+    ResidualTotalPoints   int
+
+    // Risk and textual rationale
+    Risk            string
+    Recommendations []string
+    Rationale       []string
+}
+
+type StabilityData struct {
+    Containers  []ContainerStability
+    GeneratedAt time.Time
+    ProjectName string
+    Seasonal    SeasonalData
+    Notes       string
+}
+
+// -----------------------------
+// Вспомогательные статистические функции
+// -----------------------------
+func copyFloat64Slice(src []float64) []float64 {
+    out := make([]float64, 0, len(src))
+    for _, v := range src {
+        if math.IsNaN(v) || math.IsInf(v, 0) {
+            continue
+        }
+        out = append(out, v)
+    }
+    return out
+}
+
+func percentile(data []float64, q float64) float64 {
+    n := len(data)
+    if n == 0 {
+        return 0.0
+    }
+    s := make([]float64, n)
+    copy(s, data)
+    sort.Float64s(s)
+    if q <= 0 {
+        return s[0]
+    }
+    if q >= 100 {
+        return s[n-1]
+    }
+    pos := (q / 100.0) * float64(n-1)
+    lower := int(math.Floor(pos))
+    upper := int(math.Ceil(pos))
+    if lower == upper {
+        return s[lower]
+    }
+    frac := pos - float64(lower)
+    return s[lower]*(1-frac) + s[upper]*frac
+}
+
+func meanStd(data []float64) (float64, float64) {
+    n := len(data)
+    if n == 0 {
+        return 0.0, 0.0
+    }
+    var sum float64
+    for _, v := range data {
+        sum += v
+    }
+    mean := sum / float64(n)
+    var ssum float64
+    for _, v := range data {
+        d := v - mean
+        ssum += d * d
+    }
+    variance := ssum / float64(n)
+    std := math.Sqrt(variance)
+    return mean, std
+}
+
+func mad(data []float64) float64 {
+    n := len(data)
+    if n == 0 {
+        return 0.0
+    }
+    s := make([]float64, n)
+    copy(s, data)
+    sort.Float64s(s)
+    med := s[n/2]
+    absdev := make([]float64, 0, n)
+    for _, v := range s {
+        absdev = append(absdev, math.Abs(v-med))
+    }
+    sort.Float64s(absdev)
+    return absdev[len(absdev)/2]
+}
+
+func safeCV(data []float64) float64 {
+    mean, std := meanStd(data)
+    eps := 1e-9
+    if math.Abs(mean) > eps {
+        return std / math.Abs(mean)
+    }
+    med := percentile(data, 50)
+    if math.Abs(med) < eps {
+        return 0.0
+    }
+    m := mad(data)
+    return m / math.Abs(med)
+}
+
+func meanFloat64(arr []float64) float64 {
+    if len(arr) == 0 {
+        return 0.0
+    }
+    var s float64
+    for _, v := range arr {
+        s += v
+    }
+    return s / float64(len(arr))
+}
+
+func countNonZeroInts(arr []float64) int {
+    sum := 0
+    for _, v := range arr {
+        if !math.IsNaN(v) && !math.IsInf(v, 0) && int(math.Round(v)) > 0 {
+            sum += int(math.Round(v))
+        }
+    }
+    return sum
+}
+
+// -----------------------------
+// StabilityScore и факторы SF/LF
+// -----------------------------
+func stabilityScore(cv, burstiness, repeatability float64) float64 {
+    // cvComponent: 1 - tanh(cv / cCV) -> при большом CV компонент близок к 0
+    cvComponent := 1.0 - math.Tanh(cv/cCV)
+    // burstComponent: 1 - tanh(log(burst+1)/cB) -> при большом burst компонент близок к 0
+    burstComponent := 1.0 - math.Tanh(math.Log(burstiness+1.0)/cB)
+    x := weightCV*cvComponent + weightBurst*burstComponent + weightRep*repeatability
+    exp := math.Exp(-sigmoidK * (x - sigmoidX0))
+    score := 1.0 / (1.0 + exp)
+    if score < 0 {
+        return 0
+    }
+    if score > 1 {
+        return 1
+    }
+    return score
+}
+
+func computeSFandLF(stabScore, globalConf, trendFactor float64) (float64, float64) {
+    oneMinus := 1.0 - stabScore
+    if oneMinus < 0 {
+        oneMinus = 0
+    }
+    trendAdj := 1.0
+    if trendFactor > 1.0 {
+        trendAdj = 1.0 + betaT*(trendFactor-1.0)
+    }
+    trendAdjLF := 1.0
+    if trendFactor > 1.0 {
+        trendAdjLF = 1.0 + gammaT*(trendFactor-1.0)
+    }
+    sf := 1.0 + oneMinus*sMax*(1.0+betaG*globalConf)*trendAdj
+    lf := 1.0 + oneMinus*lMax*(1.0+gammaG*globalConf)*trendAdjLF
+
+    if sf < 1.0 {
+        sf = 1.0
+    }
+    if lf < 1.0 {
+        lf = 1.0
+    }
+    if sf > 1.0+sMax {
+        sf = 1.0 + sMax
+    }
+    if lf > 1.0+lMax {
+        lf = 1.0 + lMax
+    }
+    return sf, lf
+}
+
+// -----------------------------
+// Residual / anomaly detection (MAD-based)
+// -----------------------------
+type anomalyResult struct {
+    Frequency    float64
+    MaxAmplitude float64
+    Count        int
+    Total        int
+}
+
+func detectResidualAnomalies(residual []float64, p99Base float64) anomalyResult {
+    n := len(residual)
+    if n == 0 {
+        return anomalyResult{Frequency: 0, MaxAmplitude: 0, Count: 0, Total: 0}
+    }
+    med := percentile(residual, 50)
+    m := mad(residual)
+    threshold := madK * m
+    count := 0
+    maxAmp := 0.0
+    for _, v := range residual {
+        if math.Abs(v-med) > threshold {
+            count++
+            amp := math.Abs(v - med)
+            if amp > maxAmp {
+                maxAmp = amp
+            }
+        }
+    }
+    freq := float64(count) / float64(n)
+    normAmp := 0.0
+    if p99Base > 0 {
+        normAmp = maxAmp / p99Base
+    }
+    return anomalyResult{Frequency: freq, MaxAmplitude: normAmp, Count: count, Total: n}
+}
+
+// -----------------------------
+// Анализ одного контейнера (пошагово)
+// -----------------------------
+func analyzeContainer(c Container, seasonal SeasonalData) ContainerStability {
+    cs := ContainerStability{
+        Name:                 c.ContainerName,
+        CurrentCPURequest:    c.CPURequest,
+        CurrentCPULimit:      c.CPULimit,
+        CurrentMemoryRequest: c.MemoryRequest,
+        CurrentMemoryLimit:   c.MemoryLimit,
+    }
+
+    // ЭТАП 1: подготовка рядов
+    cpu := copyFloat64Slice(c.CPUUsage)
+    mem := copyFloat64Slice(c.MemoryUsage)
+    th := copyFloat64Slice(c.Throttling)
+    oomCount := countNonZeroInts(c.OOMKills)
+
+    // ЭТАП 2: сопоставление точек со слотами недели (weekday*24 + hour)
+    n := len(c.Timestamps)
+    sIndices := make([]int, 0)
+    for i := 0; i < n; i++ {
+        if seasonal.IsSeasonal && len(seasonal.Slots168) == 168 {
+            t := time.Unix(c.Timestamps[i], 0).UTC()
+            slot := int(t.Weekday())*24 + t.Hour()
+            if slot >= 0 && slot < 168 && seasonal.Slots168[slot] {
+                sIndices = append(sIndices, i)
+            }
+        }
+    }
+
+    // ЭТАП 3: выбор базы для sizing
+    useSeasonal := false
+    if seasonal.IsSeasonal && len(sIndices) >= minPointsForSeasonal {
+        useSeasonal = true
+    }
+
+    // helper: extract values by indices
+    extract := func(arr []float64, idxs []int) []float64 {
+        out := make([]float64, 0, len(idxs))
+        for _, i := range idxs {
+            if i >= 0 && i < len(arr) {
+                out = append(out, arr[i])
+            }
+        }
+        return out
+    }
+
+    var cpuBasePoints, memBasePoints []float64
+    if useSeasonal {
+        cpuBasePoints = extract(cpu, sIndices)
+        memBasePoints = extract(mem, sIndices)
+    } else {
+        cpuBasePoints = copyFloat64Slice(cpu)
+        memBasePoints = copyFloat64Slice(mem)
+    }
+
+    // ЭТАП 4: статистики CPU
+    cs.CPU_P50 = percentile(cpuBasePoints, 50)
+    cs.CPU_P90 = percentile(cpuBasePoints, 90)
+    cs.CPU_P95 = percentile(cpuBasePoints, 95)
+    cs.CPU_P99 = percentile(cpuBasePoints, 99)
+    cs.CPU_Med = percentile(cpuBasePoints, 50)
+    cs.CPU_Mean, cs.CPU_Std = meanStd(cpuBasePoints)
+    cs.CPU_CV = safeCV(cpuBasePoints)
+    den := cs.CPU_P50
+    if den <= 0 {
+        den = 1e-9
+    }
+    cs.CPU_Burstiness = cs.CPU_P99 / den
+    cs.CPU_ThrottlingMean = meanFloat64(th)
+    cs.CPU_GlobalP99 = percentile(copyFloat64Slice(cpu), 99)
+    cs.CPU_GlobalMedian = percentile(copyFloat64Slice(cpu), 50)
+
+    // ЭТАП 5: статистики Memory
+    cs.Mem_P50 = percentile(memBasePoints, 50)
+    cs.Mem_P90 = percentile(memBasePoints, 90)
+    cs.Mem_P95 = percentile(memBasePoints, 95)
+    cs.Mem_P99 = percentile(memBasePoints, 99)
+    cs.Mem_Med = percentile(memBasePoints, 50)
+    cs.Mem_Mean, cs.Mem_Std = meanStd(memBasePoints)
+    cs.Mem_CV = safeCV(memBasePoints)
+    cs.OOMKills = oomCount
+    cs.Mem_GlobalP99 = percentile(copyFloat64Slice(mem), 99)
+    cs.Mem_GlobalMed = percentile(copyFloat64Slice(mem), 50)
+
+    // ЭТАП 6: repeatability (если seasonal)
+    repeatability := 1.0
+    if useSeasonal {
+        if len(c.Timestamps) > 0 {
+            t0 := time.Unix(c.Timestamps[0], 0).UTC().Truncate(24 * time.Hour)
+            tlast := time.Unix(c.Timestamps[len(c.Timestamps)-1], 0).UTC().Truncate(24 * time.Hour)
+            weeks := int((tlast.Sub(t0).Hours()/24.0)/7.0) + 1
+            if weeks < 1 {
+                weeks = 1
+            }
+            weeksPerSlot := make(map[int]map[int]bool)
+            for i := 0; i < len(c.Timestamps); i++ {
+                t := time.Unix(c.Timestamps[i], 0).UTC()
+                slot := int(t.Weekday())*24 + t.Hour()
+                weekIdx := int(t.Truncate(24 * time.Hour).Sub(t0).Hours()/24.0) / 7
+                if weeksPerSlot[slot] == nil {
+                    weeksPerSlot[slot] = make(map[int]bool)
+                }
+                weeksPerSlot[slot][weekIdx] = true
+            }
+            sumR := 0.0
+            countSlots := 0
+            for slot := 0; slot < 168; slot++ {
+                if seasonal.Slots168[slot] {
+                    countSlots++
+                    if weeksPerSlot[slot] != nil {
+                        sumR += float64(len(weeksPerSlot[slot])) / float64(weeks)
+                    }
+                }
+            }
+            if countSlots > 0 {
+                repeatability = sumR / float64(countSlots)
+            } else {
+                repeatability = 0.0
+            }
+        }
+    }
+
+    // ЭТАП 7: StabilityScore
+    cs.StabilityScore = stabilityScore(cs.CPU_CV, cs.CPU_Burstiness, repeatability)
+
+    // ЭТАП 8: SF и LF
+    cs.SF, cs.LF = computeSFandLF(cs.StabilityScore, seasonal.GlobalConf, seasonal.TrendFactor)
+
+    // ЭТАП 9: p95_base / p99_base
+    var p95BaseCPU, p99BaseCPU, p95BaseMem, p99BaseMem float64
+    if useSeasonal {
+        p95BaseCPU = cs.CPU_P95
+        p99BaseCPU = cs.CPU_P99
+        p95BaseMem = cs.Mem_P95
+        p99BaseMem = cs.Mem_P99
+
+        nonPeakIdx := make([]int, 0)
+        for i := 0; i < n; i++ {
+            t := time.Unix(c.Timestamps[i], 0).UTC()
+            slot := int(t.Weekday())*24 + t.Hour()
+            if slot < 0 || slot >= 168 || !seasonal.Slots168[slot] {
+                nonPeakIdx = append(nonPeakIdx, i)
+            }
+        }
+        nonPeakCPU := extract(cpu, nonPeakIdx)
+        nonPeakMem := extract(mem, nonPeakIdx)
+        p95NonPeakCPU := percentile(nonPeakCPU, 95)
+        p95NonPeakMem := percentile(nonPeakMem, 95)
+
+        alpha := 0.5 + 0.5*seasonal.GlobalConf
+        if alpha > 1.0 {
+            alpha = 1.0
+        }
+        p95BaseCPU = alpha*p95BaseCPU + (1.0-alpha)*p95NonPeakCPU
+        p95BaseMem = alpha*p95BaseMem + (1.0-alpha)*p95NonPeakMem
+    } else {
+        p95BaseCPU = percentile(copyFloat64Slice(cpu), 95)
+        p99BaseCPU = percentile(copyFloat64Slice(cpu), 99)
+        p95BaseMem = percentile(copyFloat64Slice(mem), 95)
+        p99BaseMem = percentile(copyFloat64Slice(mem), 99)
+    }
+
+    // ЭТАП 10: расчёт request/limit
+    sfMed := 0.9 * cs.SF
+    proposedReqCPU := math.Max(p95BaseCPU*cs.SF, cs.CPU_Med*sfMed)
+    proposedReqMem := math.Max(p95BaseMem*cs.SF, cs.Mem_Med*sfMed)
+    proposedLimitCPU := math.Max(p99BaseCPU*cs.LF, proposedReqCPU*minLimitMultiplier)
+    proposedLimitMem := math.Max(p99BaseMem*cs.LF, proposedReqMem*minLimitMultiplier)
+
+    // ЭТАП 11: residual/anomaly analysis
+    var residualCPU []float64
+    if useSeasonal {
+        nonPeakIdx := make([]int, 0)
+        for i := 0; i < n; i++ {
+            t := time.Unix(c.Timestamps[i], 0).UTC()
+            slot := int(t.Weekday())*24 + t.Hour()
+            if slot < 0 || slot >= 168 || !seasonal.Slots168[slot] {
+                nonPeakIdx = append(nonPeakIdx, i)
+            }
+        }
+        residualCPU = extract(cpu, nonPeakIdx)
+    } else {
+        med := percentile(copyFloat64Slice(cpu), 50)
+        residualCPU = make([]float64, 0, len(cpu))
+        for _, v := range cpu {
+            residualCPU = append(residualCPU, v-med)
+        }
+    }
+    an := detectResidualAnomalies(residualCPU, p99BaseCPU)
+    cs.ResidualAnomalyFreq = an.Frequency
+    cs.ResidualAnomalyMaxAmp = an.MaxAmplitude
+    cs.ResidualAnomalyCount = an.Count
+    cs.ResidualTotalPoints = an.Total
+
+    if an.Frequency > anomalyFrequencyThreshold || an.MaxAmplitude > 1.5 {
+        proposedLimitCPU = proposedLimitCPU * anomalyOverrideFactor
+    }
+
+    // ЭТАП 12: критические overrides
+    if cs.OOMKills > 0 {
+        minLimit := cs.Mem_GlobalP99 * 1.2
+        if proposedLimitMem < minLimit {
+            proposedLimitMem = minLimit
+        }
+    }
+    if cs.CPU_ThrottlingMean > throttlingWarningPct {
+        delta := math.Min(0.5, cs.CPU_ThrottlingMean/20.0)
+        proposedLimitCPU = proposedLimitCPU * (1.0 + delta)
+    }
+
+    // ЭТАП 13: sanity и округление
+    if proposedReqCPU > proposedLimitCPU {
+        proposedLimitCPU = proposedReqCPU * minLimitMultiplier
+    }
+    if proposedReqMem > proposedLimitMem {
+        proposedLimitMem = proposedReqMem * minLimitMultiplier
+    }
+    proposedReqCPU = math.Ceil(proposedReqCPU)
+    proposedLimitCPU = math.Ceil(proposedLimitCPU)
+    proposedReqMem = math.Ceil(proposedReqMem)
+    proposedLimitMem = math.Ceil(proposedLimitMem)
+
+    cs.ProposedCPURequest = proposedReqCPU
+    cs.ProposedCPULimit = proposedLimitCPU
+    cs.ProposedMemoryRequest = proposedReqMem
+    cs.ProposedMemoryLimit = proposedLimitMem
+
+    // ЭТАП 14: классификация риска
+    risk := "OK"
+    if cs.OOMKills > 0 || cs.CPU_ThrottlingMean > throttlingCriticalPct || an.MaxAmplitude > 3.0 {
+        risk = "CRITICAL"
+    } else if cs.CPU_ThrottlingMean > throttlingWarningPct || cs.StabilityScore < 0.3 || (seasonal.TrendFactor > 1.2 && seasonal.GlobalConf > 0.6) {
+        risk = "WARNING"
+    }
+    cs.Risk = risk
+
+    // ЭТАП 15: рекомендации и rationale
+    recs := make([]string, 0)
+    rationale := make([]string, 0)
+
+    recs = append(recs, fmt.Sprintf("Текущие: CPU req=%.0fm lim=%.0fm; MEM req=%.0fMi lim=%.0fMi",
+        cs.CurrentCPURequest, cs.CurrentCPULimit, cs.CurrentMemoryRequest, cs.CurrentMemoryLimit))
+    recs = append(recs, fmt.Sprintf("Рекомендуемые: CPU req=%.0fm lim=%.0fm; MEM req=%.0fMi lim=%.0fMi",
+        cs.ProposedCPURequest, cs.ProposedCPULimit, cs.ProposedMemoryRequest, cs.ProposedMemoryLimit))
+
+    rationale = append(rationale, fmt.Sprintf("CPU p50=%.0fm p95=%.0fm p99=%.0fm (по базе)", cs.CPU_P50, cs.CPU_P95, cs.CPU_P99))
+    rationale = append(rationale, fmt.Sprintf("CPU global p99=%.0fm median=%.0fm (для override)", cs.CPU_GlobalP99, cs.CPU_GlobalMedian))
+    rationale = append(rationale, fmt.Sprintf("StabilityScore=%.3f (CV=%.3f, burst=%.3f, repeatability=%.3f)", cs.StabilityScore, cs.CPU_CV, cs.CPU_Burstiness, repeatability))
+    rationale = append(rationale, fmt.Sprintf("SF=%.3f LF=%.3f (derived from StabilityScore, GlobalConf=%.3f, TrendFactor=%.3f)", cs.SF, cs.LF, seasonal.GlobalConf, seasonal.TrendFactor))
+    rationale = append(rationale, fmt.Sprintf("Throttling mean=%.2f%%; OOMKills=%d", cs.CPU_ThrottlingMean, cs.OOMKills))
+    rationale = append(rationale, fmt.Sprintf("Mem p50=%.0fMi p95=%.0fMi p99=%.0fMi (по базе)", cs.Mem_P50, cs.Mem_P95, cs.Mem_P99))
+    rationale = append(rationale, fmt.Sprintf("Mem global p99=%.0fMi median=%.0fMi", cs.Mem_GlobalP99, cs.Mem_GlobalMed))
+    rationale = append(rationale, fmt.Sprintf("Residual anomalies: freq=%.3f count=%d total=%d maxAmp=%.3f (normed to p99_base)", cs.ResidualAnomalyFreq, cs.ResidualAnomalyCount, cs.ResidualTotalPoints, cs.ResidualAnomalyMaxAmp))
+    if cs.ResidualAnomalyFreq > anomalyFrequencyThreshold || cs.ResidualAnomalyMaxAmp > 1.5 {
+        rationale = append(rationale, "Residual anomalies detected -> increased limit by anomaly override factor.")
+    }
+    rationale = append(rationale, fmt.Sprintf("Request основан на p95_base * SF (p95_base=%.2f, SF=%.3f) или median*SF_med; выбран максимум.", p95BaseCPU, cs.SF))
+    rationale = append(rationale, fmt.Sprintf("Limit основан на max(p99_base * LF, request * %.2f) с дополнительными override (OOM/throttling/anomalies).", minLimitMultiplier))
+
+    if risk == "CRITICAL" {
+        recs = append(recs, "CRITICAL: немедленно расследовать OOM/throttling/anomalies; рассмотреть увеличение лимитов и root cause analysis.")
+    } else if risk == "WARNING" {
+        recs = append(recs, "WARNING: наблюдается повышенный риск (throttling/low stability/trend). Рекомендуется мониторинг и возможное увеличение лимитов.")
+    } else {
+        recs = append(recs, "OK: текущие показатели в пределах нормы; предложенные значения сбалансированы между надежностью и экономией.")
+    }
+
+    cs.Recommendations = recs
+    cs.Rationale = rationale
+
+    return cs
+}
+
+// -----------------------------
+// AnalyzeStability: возвращает готовый текстовый отчёт (reportText) и ошибку
+// -----------------------------
+// Формат отчёта:
+//  - Общая секция сезонности (один раз).
+//  - Для каждого контейнера блок:
+//    -------------------------
+//    <containerName>
+//    было:
+//      CPU: req=... lim=...
+//      MEM: req=... lim=...
+//
+//    стало:
+//      CPU: req=... lim=...
+//      MEM: req=... lim=...
+//
+//    параметры и пояснения:
+//      - p50_cpu = ...
+//      - p95_base_cpu = ...
+//      - p99_base_cpu = ...
+//      - p50_mem = ...
+//      - p95_base_mem = ...
+//      - p99_base_mem = ...
+//      - SF = ...
+//      - LF = ...
+//      - throttling_mean = ...
+//      - OOMKills = ...
+//      - StabilityScore = ...
+//      - residual_anomalies = ...
+//      - почему request такой
+//      - почему limit такой
+//    -------------------------
+//
+func AnalyzeStability(containers []Container, seasonal SeasonalData, projectName string) (string, error) {
+    var b strings.Builder
+    now := time.Now().UTC()
+
+    // Заголовок и общая информация о сезонности (печатается один раз)
+    b.WriteString(fmt.Sprintf("Stability Report for project: %s\n", projectName))
+    b.WriteString(fmt.Sprintf("Generated at: %s\n\n", now.Format(time.RFC3339)))
+    b.WriteString("Seasonality summary (printed once):\n")
+    b.WriteString(fmt.Sprintf("  IsSeasonal: %v\n", seasonal.IsSeasonal))
+    b.WriteString(fmt.Sprintf("  GlobalConf: %.3f\n", seasonal.GlobalConf))
+    b.WriteString(fmt.Sprintf("  TrendFactor: %.3f\n", seasonal.TrendFactor))
+    if seasonal.Notes != "" {
+        b.WriteString(fmt.Sprintf("  Notes: %s\n", seasonal.Notes))
+    }
+    b.WriteString("\nLegend: p95/p99 are percentiles used for sizing; SF/LF are safety/spike factors derived from StabilityScore.\n\n")
+
+    // Анализ каждого контейнера и формирование блока отчёта
+    for _, c := range containers {
+        cs := analyzeContainer(c, seasonal)
+
+        b.WriteString("-------------------------\n")
+        b.WriteString(fmt.Sprintf("%s\n", cs.Name))
+        b.WriteString("было:\n")
+        b.WriteString(fmt.Sprintf("  CPU: req=%.0fm lim=%.0fm\n", cs.CurrentCPURequest, cs.CurrentCPULimit))
+        b.WriteString(fmt.Sprintf("  MEM: req=%.0fMi lim=%.0fMi\n\n", cs.CurrentMemoryRequest, cs.CurrentMemoryLimit))
+
+        b.WriteString("стало:\n")
+        b.WriteString(fmt.Sprintf("  CPU: req=%.0fm lim=%.0fm\n", cs.ProposedCPURequest, cs.ProposedCPULimit))
+        b.WriteString(fmt.Sprintf("  MEM: req=%.0fMi lim=%.0fMi\n\n", cs.ProposedMemoryRequest, cs.ProposedMemoryLimit))
+
+        b.WriteString("параметры и пояснения:\n")
+        // CPU params
+        b.WriteString(fmt.Sprintf("  - CPU p50=%.0fm p95=%.0fm p99=%.0fm (по базе)\n", cs.CPU_P50, cs.CPU_P95, cs.CPU_P99))
+        b.WriteString(fmt.Sprintf("  - CPU global p99=%.0fm median=%.0fm (используются для override)\n", cs.CPU_GlobalP99, cs.CPU_GlobalMedian))
+        // Memory params
+        b.WriteString(fmt.Sprintf("  - MEM p50=%.0fMi p95=%.0fMi p99=%.0fMi (по базе)\n", cs.Mem_P50, cs.Mem_P95, cs.Mem_P99))
+        b.WriteString(fmt.Sprintf("  - MEM global p99=%.0fMi median=%.0fMi\n", cs.Mem_GlobalP99, cs.Mem_GlobalMed))
+
+        // factors and signals
+        b.WriteString(fmt.Sprintf("  - SF (safety factor)=%.3f  (увеличивает request; зависит от StabilityScore, GlobalConf, Trend)\n", cs.SF))
+        b.WriteString(fmt.Sprintf("  - LF (spike factor)=%.3f  (увеличивает limit; зависит от StabilityScore, GlobalConf, Trend)\n", cs.LF))
+        b.WriteString(fmt.Sprintf("  - throttling_mean=%.2f%%  (если >%.1f%% -> warning)\n", cs.CPU_ThrottlingMean, throttlingWarningPct))
+        b.WriteString(fmt.Sprintf("  - OOMKills=%d  (если >0 -> critical)\n", cs.OOMKills))
+        b.WriteString(fmt.Sprintf("  - StabilityScore=%.3f  (1.0 = очень стабильный ряд; 0 = очень нестабилен)\n", cs.StabilityScore))
+        b.WriteString(fmt.Sprintf("  - residual_anomalies: freq=%.3f count=%d total=%d maxAmp=%.3f\n", cs.ResidualAnomalyFreq, cs.ResidualAnomalyCount, cs.ResidualTotalPoints, cs.ResidualAnomalyMaxAmp))
+
+        // подробные rationale
+        b.WriteString("  - подробное обоснование:\n")
+        for _, r := range cs.Rationale {
+            b.WriteString(fmt.Sprintf("    * %s\n", r))
+        }
+
+        // рекомендации
+        b.WriteString("  - рекомендации:\n")
+        for _, rec := range cs.Recommendations {
+            b.WriteString(fmt.Sprintf("    - %s\n", rec))
+        }
+        b.WriteString(fmt.Sprintf("  - риск: %s\n", cs.Risk))
+        b.WriteString("-------------------------\n\n")
+    }
+
+    return b.String(), nil
+}
+
+// -----------------------------
+// Вспомогательная функция extract (используется в analyzeContainer)
+// -----------------------------
+func extract(arr []float64, idxs []int) []float64 {
+    out := make([]float64, 0, len(idxs))
+    for _, i := range idxs {
+        if i >= 0 && i < len(arr) {
+            out = append(out, arr[i])
+        }
+    }
+    return out
+}
